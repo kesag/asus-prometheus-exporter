@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"encoding/base64"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -22,12 +23,76 @@ const COOKIE_EXPIRY_FILE_DIR string = "CookieExpiryTime.json"
 const COOKIE_FILE_DIR string = "cookie.json"
 const COOKIE_EXPIRY_DURATION time.Duration = 2 * time.Hour
 const NAMESPACE = "asus"
+
 var (
-	hostPort = flag.Int("prom.port", 8000, "port to expose prometeus metrics")
-	UserName = flag.String("uname", "nil", "login username for asus router")
-	Password = flag.String("passwd", "nil", "login password for asus router")
+	hostPort       = flag.Int("prom.port", 8000, "port to expose prometeus metrics")
+	UserName       = flag.String("uname", "nil", "login username for asus router")
+	Password       = flag.String("passwd", "nil", "login password for asus router")
 	AUTHENTICATION string
 )
+
+// asusRoundTripper is a middleware that logs HTTP requests and handles ASUS API errors
+type asusRoundTripper struct {
+	proxied http.RoundTripper
+}
+
+func (art *asusRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	start := time.Now()
+
+	res, err := art.proxied.RoundTrip(req)
+
+	duration := time.Since(start).Round(10 * time.Microsecond)
+
+	if err != nil {
+		log.Printf("%s %s - Error: %v (%v)", req.Method, req.URL, err, duration)
+	} else {
+		// Read the response body
+		bodyBytes, readErr := io.ReadAll(res.Body)
+		res.Body.Close()
+
+		if readErr != nil {
+			log.Printf("%s %s %d (%v) - Error reading body: %v", req.Method, req.URL, res.StatusCode, duration, readErr)
+		} else {
+			// Format body on a single line
+			bodyStr := strings.ReplaceAll(strings.TrimSpace(string(bodyBytes)), "\n", " ")
+			log.Printf("%s %s %d (%v) %s", req.Method, req.URL, res.StatusCode, duration, bodyStr)
+			// Check for ASUS API error codes
+			var errorCheck struct {
+				ErrorStatus string `json:"error_status"`
+			}
+			if jsonErr := json.Unmarshal(bodyBytes, &errorCheck); jsonErr == nil && errorCheck.ErrorStatus != "" && errorCheck.ErrorStatus != "0" {
+				// Restore body first so error details are available
+				res.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+				log.Printf("ASUS API error: %s", errorCheck.ErrorStatus)
+				switch errorCheck.ErrorStatus {
+				case "1":
+					return res, fmt.Errorf("ASUS API error_status: %s (bad credentials)", errorCheck.ErrorStatus)
+				case "2":
+					return res, fmt.Errorf("ASUS API error_status: %s (unauthorized)", errorCheck.ErrorStatus)
+				case "3":
+					return res, fmt.Errorf("ASUS API error_status: %s (temporary block - too many attempts)", errorCheck.ErrorStatus)
+				case "10":
+					return res, fmt.Errorf("ASUS API error_status: %s (captcha required)", errorCheck.ErrorStatus)
+				default:
+					return res, fmt.Errorf("ASUS API error_status: %s", errorCheck.ErrorStatus)
+				}
+			}
+			// Restore the body so downstream code can read it
+			res.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+		}
+	}
+
+	return res, err
+}
+
+// newAsusClient creates an HTTP client with logging and ASUS API error handling
+func newAsusClient() *http.Client {
+	return &http.Client{
+		Transport: &asusRoundTripper{
+			proxied: http.DefaultTransport,
+		},
+	}
+}
 
 // unused
 type hookDetails struct {
@@ -138,7 +203,7 @@ func getCookieFromRouter() (asusCookie, error) {
 
 	payload := strings.NewReader(loginAuth)
 
-	client := &http.Client{}
+	client := newAsusClient()
 
 	req, err := http.NewRequest(method, uri, payload)
 	if err != nil {
@@ -146,7 +211,7 @@ func getCookieFromRouter() (asusCookie, error) {
 	}
 
 	req.Header.Add("User-Agent", "asusrouter-Android-DUTUtil-1.0.0.245")
-	req.Header.Add("Content-Type", "appliction/x-www-form-urlencoded")
+	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -175,6 +240,12 @@ func getCookieFromRouter() (asusCookie, error) {
 			continue
 		}
 	}
+
+	// Validate that we received a valid token
+	if MainAsusCookie.AsusToken == "" {
+		return MainAsusCookie, fmt.Errorf("received empty asus_token from router (authentication may have failed)")
+	}
+
 	return MainAsusCookie, nil
 }
 
@@ -238,12 +309,10 @@ func refreshCookie(duration time.Duration) error {
 	if errors.Is(ExpiryErr, os.ErrNotExist) || errors.Is(CookieErr, os.ErrNotExist) {
 		// if either file is does not exist generate/re-generate both
 		// write new cookie expiry
-		log.Printf("%s does not exist\n", COOKIE_EXPIRY_FILE_DIR)
 		if err := writeNewCookieExpiry(duration); err != nil {
 			return fmt.Errorf("writeNewCookieExpiry Error: %s", err)
 		}
 		// write new cookie
-		log.Printf("%s does not exist\n", COOKIE_FILE_DIR)
 		if err := writeNewCookie(); err != nil {
 			return fmt.Errorf("writeNewCookie Error: %s", err)
 		}
@@ -304,14 +373,13 @@ func getHook(hook string, asusInterface asusCookie) ([]byte, error) {
 
 	uri := fmt.Sprintf("http://%s%s", targetHost, targetPath)
 
-	client := &http.Client{}
+	client := newAsusClient()
 	req, err := http.NewRequest(method, uri, payload)
 	if err != nil {
 		return nil, fmt.Errorf("Error Setting Request: %s", err)
 	}
 
 	req.Header.Add("User-Agent", "asusrouter-Android-DUTUtil-1.0.0.245")
-	req.Header.Add("Content-Type", "appliction/x-www-form-urlencoded")
 	req.Header.Add("Cookie", asusTokenString)
 	res, err := client.Do(req)
 	if err != nil {
@@ -339,9 +407,10 @@ func getMetricsStrings(hook string) ([]byte, error) {
 		return nil, fmt.Errorf("Error Getting Hook: %s", err)
 	}
 
-	substring := strings.TrimSpace(string(data)[len(hook)+3 : len(data)-2])
+	// Extract the JSON content by removing the hook prefix and wrapper characters
+	parsedData := strings.TrimSpace(string(data)[len(hook)+3 : len(data)-2])
 
-	return []byte(fmt.Sprintf("{%s}", substring)), nil
+	return []byte(fmt.Sprintf("{%s}", parsedData)), nil
 }
 
 // Gets the metrics from the router returns []byte
@@ -372,8 +441,9 @@ type metrics struct {
 
 // represents the usage of single CPU core
 type cpuUsage struct {
-	CPU_total float64
-	CPU_usage float64
+	CPU_total      float64
+	CPU_usage      float64
+	CPU_percentage float64
 }
 
 // parses the raw CPU hook data
@@ -492,6 +562,8 @@ var _ prometheus.Collector = &basicCollector{}
 // implements prometheus basic collector
 type basicCollector struct {
 	cpuUsage         *prometheus.Desc
+	cpuTotal         *prometheus.Desc
+	cpuUsageRaw      *prometheus.Desc
 	BridgeTraffic    *prometheus.Desc
 	InternetTraffic  *prometheus.Desc
 	WiredTraffic     *prometheus.Desc
@@ -507,6 +579,18 @@ func NewBasicCollector(stats func() ([]AsusStats, error)) prometheus.Collector {
 		cpuUsage: prometheus.NewDesc(
 			"cpu_usage",
 			"the usage of each cpu core",
+			[]string{"cpu_core_number"},
+			nil,
+		),
+		cpuTotal: prometheus.NewDesc(
+			"cpu_total",
+			"total cpu time counter for each core",
+			[]string{"cpu_core_number"},
+			nil,
+		),
+		cpuUsageRaw: prometheus.NewDesc(
+			"cpu_usage_raw",
+			"raw cpu usage counter for each core",
 			[]string{"cpu_core_number"},
 			nil,
 		),
@@ -554,6 +638,8 @@ func NewBasicCollector(stats func() ([]AsusStats, error)) prometheus.Collector {
 func (c *basicCollector) Describe(ch chan<- *prometheus.Desc) {
 	ds := []*prometheus.Desc{
 		c.cpuUsage,
+		c.cpuTotal,
+		c.cpuUsageRaw,
 		c.BridgeTraffic,
 		c.InternetTraffic,
 		c.WiredTraffic,
@@ -583,6 +669,8 @@ func (c *basicCollector) Collect(ch chan<- prometheus.Metric) {
 		// If an error occurs, send an invalid metric to notify
 		// Prometheus of the problem.
 		ch <- prometheus.NewInvalidMetric(c.cpuUsage, err)
+		ch <- prometheus.NewInvalidMetric(c.cpuTotal, err)
+		ch <- prometheus.NewInvalidMetric(c.cpuUsageRaw, err)
 		ch <- prometheus.NewInvalidMetric(c.BridgeTraffic, err)
 		ch <- prometheus.NewInvalidMetric(c.InternetTraffic, err)
 		ch <- prometheus.NewInvalidMetric(c.WiredTraffic, err)
@@ -593,23 +681,25 @@ func (c *basicCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	for _, s := range stats {
 		for i, usage := range s.CPUusage {
-			usages := []struct {
-				CPUCore  string
-				CPUTotal float64
-				CPUusage float64
-			}{
-				{CPUCore: fmt.Sprintf("CPU %d", i+1),
-					CPUTotal: usage.CPU_total,
-					CPUusage: usage.CPU_usage},
-			}
-			for _, usageT := range usages {
-				ch <- prometheus.MustNewConstMetric(
-					c.cpuUsage,
-					prometheus.GaugeValue,
-					usageT.CPUusage,
-					usageT.CPUCore,
-				)
-			}
+			coreLabel := fmt.Sprintf("CPU %d", i+1)
+			ch <- prometheus.MustNewConstMetric(
+				c.cpuUsage,
+				prometheus.GaugeValue,
+				usage.CPU_percentage,
+				coreLabel,
+			)
+			ch <- prometheus.MustNewConstMetric(
+				c.cpuTotal,
+				prometheus.CounterValue,
+				usage.CPU_total,
+				coreLabel,
+			)
+			ch <- prometheus.MustNewConstMetric(
+				c.cpuUsageRaw,
+				prometheus.CounterValue,
+				usage.CPU_usage,
+				coreLabel,
+			)
 		}
 		// ------------------------  Traffic Metrics  --------------------------
 		ch <- fillTraffic(s.NetDev.Bridge.RX, c.BridgeTraffic, "rx")
@@ -668,9 +758,21 @@ func ScanCPUStats(data cpuUsageUnstructured) ([]cpuUsage, error) {
 		return nil, fmt.Errorf("strconv.ParseFloat Error: %s", err)
 	}
 
-	cpuStats = append(cpuStats, cpuUsage{unstructuredCPUStats[0], unstructuredCPUStats[1]})
-	cpuStats = append(cpuStats, cpuUsage{unstructuredCPUStats[2], unstructuredCPUStats[3]})
-	cpuStats = append(cpuStats, cpuUsage{unstructuredCPUStats[4], unstructuredCPUStats[5]})
+	cpuStats = append(cpuStats, cpuUsage{
+		CPU_total:      unstructuredCPUStats[0],
+		CPU_usage:      unstructuredCPUStats[1],
+		CPU_percentage: unstructuredCPUStats[1] / unstructuredCPUStats[0] * 100,
+	})
+	cpuStats = append(cpuStats, cpuUsage{
+		CPU_total:      unstructuredCPUStats[2],
+		CPU_usage:      unstructuredCPUStats[3],
+		CPU_percentage: unstructuredCPUStats[3] / unstructuredCPUStats[2] * 100,
+	})
+	cpuStats = append(cpuStats, cpuUsage{
+		CPU_total:      unstructuredCPUStats[4],
+		CPU_usage:      unstructuredCPUStats[5],
+		CPU_percentage: unstructuredCPUStats[5] / unstructuredCPUStats[4] * 100,
+	})
 
 	//asusStats.CPUusage = cpuStats
 
@@ -753,24 +855,31 @@ func ScanStats(data UnstructuredData) ([]AsusStats, error) {
 func main() {
 	flag.Parse()
 
-	mainHandler := func(w http.ResponseWriter, r *http.Request) {
-		asusCookieToken, err := getCookie()
+	debugHandler := func(w http.ResponseWriter, r *http.Request) {
+		// Fetch and parse CPU usage data
+		var cpuDataRaw struct {
+			CPUusage cpuUsageUnstructured `json:"cpu_usage"`
+		}
+		body, err := getMetrics("cpu_usage(appobj)")
 		if err != nil {
-			log.Fatalf("Error Getting Cookie: %s", err)
+			log.Fatalf("getMetrics Error: %s", err)
+		}
+		if err = json.Unmarshal(body, &cpuDataRaw); err != nil {
+			log.Fatalf("json unmarshal error: %s", err)
+		}
+		cpuUsage, err := ScanCPUStats(cpuDataRaw.CPUusage)
+		if err != nil {
+			log.Fatalf("ScanCPUStats Error: %s", err)
+		}
+		cpuData, err := json.MarshalIndent(cpuUsage, "", "  ")
+		if err != nil {
+			log.Fatalf("json Marshal Error: %s", err)
 		}
 
-		hook := fmt.Sprint("cpu_usage()") // --------- to change into parameter ---------
-
-		cpuUsage, err := getHook(hook, asusCookieToken)
-		if err != nil {
-			log.Fatalf("Error Getting Hook: %s", err)
-		}
-
-		substring := strings.TrimSpace(string(cpuUsage)[len(hook)+3 : len(cpuUsage)-2])
 		var netdev struct {
 			NetDev netdevTrafficUnstructured `json:"netdev"`
 		}
-		body, err := getMetrics("netdev(appobj)")
+		body, err = getMetrics("netdev(appobj)")
 		if err != nil {
 			log.Fatalf("getMetrics Error: %s", err)
 		}
@@ -781,12 +890,31 @@ func main() {
 		if err != nil {
 			log.Fatalf("ScanTrafficStats Error: %s", err)
 		}
-		data, err := json.MarshalIndent(trafficUsage, "", "  ")
+		trafficData, err := json.MarshalIndent(trafficUsage, "", "  ")
 		if err != nil {
 			log.Fatalf("json Marshal Error: %s", err)
 		}
 
-		fmt.Fprintf(w, "{%s}\n%s", substring, data)
+		var memusage struct {
+			MemoryUsage MemoryUsageUnstructured `json:"memory_usage"`
+		}
+		body, err = getMetrics("memory_usage(appobj)")
+		if err != nil {
+			log.Fatalf("getMetrics Error: %s", err)
+		}
+		if err = json.Unmarshal(body, &memusage); err != nil {
+			log.Fatalf("json unmarshal error: %s", err)
+		}
+		memoryMetrics, err := ScanMemMetrics(memusage.MemoryUsage)
+		if err != nil {
+			log.Fatalf("ScanMemMetrics Error: %s", err)
+		}
+		memoryData, err := json.MarshalIndent(memoryMetrics, "", "  ")
+		if err != nil {
+			log.Fatalf("json Marshal Error: %s", err)
+		}
+
+		fmt.Fprintf(w, "CPU:\n%s\n\nTraffic:\n%s\n\nMemory:\n%s", cpuData, trafficData, memoryData)
 	}
 
 	cookie := func(w http.ResponseWriter, r *http.Request) {
@@ -848,11 +976,11 @@ func main() {
 	bc := NewBasicCollector(basicStats)
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(bc)
-	
+
 	mux := http.NewServeMux()
 	promHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
 
-	mux.HandleFunc("/main", mainHandler)
+	mux.HandleFunc("/debug", debugHandler)
 	mux.HandleFunc("/getcookie", cookie)
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {})
 	mux.Handle("/metrics", promHandler)
